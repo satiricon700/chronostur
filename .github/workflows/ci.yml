@@ -1,0 +1,83 @@
+# Chronostur v1.0 · Integración continua (GitHub Actions)
+# - unit:        pruebas unitarias en Node 20 y 22 (sin base de datos)
+# - integracion: levanta PostgreSQL + la API y ejecuta las pruebas de extremo a extremo
+name: CI
+
+on:
+  push:
+    branches: [main, develop, "feature/**"]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22]
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm install
+      - run: npm test
+
+  integracion:
+    runs-on: ubuntu-latest
+    needs: unit
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_DB: chronostur
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      NODE_ENV: test
+      PORT: 3000
+      DB_HOST: localhost
+      DB_PORT: 5432
+      DB_NAME: chronostur
+      DB_USER: postgres
+      DB_PASSWORD: ci_password
+      JWT_SECRET: clave_de_integracion_continua_de_al_menos_32_caracteres
+      BCRYPT_ROUNDS: 4
+      SEED_PASSWORD: Chronostur2026*
+      LOGIN_MAX_INTENTOS: 1000
+      REGISTRO_MAX_POR_HORA: 1000
+      BASE_URL: http://localhost:3000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install
+      - name: Crear esquema y datos semilla
+        run: npm run db:init
+      - name: Iniciar la API
+        run: |
+          nohup npm start > api.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -fsS http://localhost:3000/api/health && exit 0
+            sleep 1
+          done
+          echo "La API no arrancó"; cat api.log; exit 1
+      - name: Pruebas de integración
+        run: npm run test:integration
+      - name: Registro de la API (si falla)
+        if: failure()
+        run: cat api.log

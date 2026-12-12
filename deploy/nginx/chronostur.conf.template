@@ -1,0 +1,67 @@
+# Chronostur v1.0 · Nginx como proxy inverso con HTTPS (Let's Encrypt)
+# ${DOMINIO} se reemplaza al iniciar el contenedor (envsubst).
+
+# Límites de peticiones por IP (capa adicional a los límites de la propia API)
+limit_req_zone $binary_remote_addr zone=chronostur_auth:10m rate=20r/m;
+limit_req_zone $binary_remote_addr zone=chronostur_api:10m  rate=30r/s;
+limit_req_status 429;
+
+# Resolutor DNS interno de Docker: permite que Nginx arranque aunque la API aún no esté lista
+resolver 127.0.0.11 valid=10s ipv6=off;
+
+server {
+    listen 80;
+    server_name ${DOMINIO};
+
+    # Desafío HTTP-01 de Let's Encrypt
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name ${DOMINIO};
+
+    ssl_certificate     /etc/letsencrypt/live/${DOMINIO}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${DOMINIO}/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    # Las cabeceras de seguridad (HSTS, CSP, etc.) las añade la API con helmet
+    server_tokens off;
+    client_max_body_size 200k;
+
+    gzip on;
+    gzip_min_length 1024;
+    gzip_types text/css application/javascript application/json image/svg+xml;
+
+    set $api_upstream http://api:3000;
+
+    # Autenticación: límite más estricto
+    location /api/auth/ {
+        limit_req zone=chronostur_auth burst=10 nodelay;
+        include /etc/nginx/proxy.conf;
+        proxy_pass $api_upstream;
+    }
+
+    location /api/ {
+        limit_req zone=chronostur_api burst=60 nodelay;
+        include /etc/nginx/proxy.conf;
+        proxy_pass $api_upstream;
+    }
+
+    # Frontend estático (lo sirve la propia API)
+    location / {
+        include /etc/nginx/proxy.conf;
+        proxy_pass $api_upstream;
+    }
+}

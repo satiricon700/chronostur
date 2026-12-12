@@ -1,0 +1,99 @@
+# Chronostur v1.0 · orquestación de producción
+# Servicios: db (PostgreSQL) · api (Node/Express + frontend) · nginx (HTTPS) · backup (respaldos diarios)
+# Solo Nginx publica puertos (80/443); la API y la base de datos quedan en la red interna.
+name: chronostur
+
+services:
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-chronostur}
+      POSTGRES_USER: ${DB_USER:-chronostur}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Defina DB_PASSWORD en el archivo .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks: [interna]
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:-chronostur}
+      DB_USER: ${DB_USER:-chronostur}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_POOL_MAX: "10"
+      JWT_SECRET: ${JWT_SECRET:?Defina JWT_SECRET (mínimo 32 caracteres) en .env}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-2h}
+      BCRYPT_ROUNDS: ${BCRYPT_ROUNDS:-10}
+      SEED_PASSWORD: ${SEED_PASSWORD:-}
+      CORS_ORIGIN: https://${DOMINIO:-localhost}
+      HORAS_MIN_ANTELACION: ${HORAS_MIN_ANTELACION:-24}
+      SLOT_MINUTOS: ${SLOT_MINUTOS:-30}
+    networks: [interna]
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMINIO: ${DOMINIO:?Defina DOMINIO en .env}
+    volumes:
+      # La plantilla se procesa con envsubst (solo reemplaza ${DOMINIO})
+      - ./deploy/nginx/chronostur.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./deploy/nginx/proxy.conf:/etc/nginx/proxy.conf:ro
+      - ./deploy/certbot/www:/var/www/certbot:ro
+      - ./deploy/certbot/conf:/etc/letsencrypt:ro
+    networks: [interna]
+
+  # Solo se ejecuta bajo demanda (perfil "ssl"): emisión y renovación de certificados
+  certbot:
+    image: certbot/certbot:latest
+    profiles: ["ssl"]
+    volumes:
+      - ./deploy/certbot/www:/var/www/certbot
+      - ./deploy/certbot/conf:/etc/letsencrypt
+    networks: [interna]
+
+  backup:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGUSER: ${DB_USER:-chronostur}
+      PGPASSWORD: ${DB_PASSWORD}
+      PGDATABASE: ${DB_NAME:-chronostur}
+      BACKUP_HORA: ${BACKUP_HORA:-07:00}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+    volumes:
+      - ./backups:/backups
+      - ./deploy/backup-loop.sh:/backup-loop.sh:ro
+    command: ["sh", "/backup-loop.sh"]
+    networks: [interna]
+
+networks:
+  interna:
+
+volumes:
+  pgdata:
